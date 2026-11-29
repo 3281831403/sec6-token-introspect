@@ -16,15 +16,17 @@ def parse_scope(scope):
     """Split a space-delimited scope claim into ordered unique tokens."""
     if not isinstance(scope, str):
         raise ValueError("scope must be a string")
-    return [item for item in scope.split(" ") if item]
+    tokens = []
+    for item in scope.split(" "):
+        if item and item not in tokens:
+            tokens.append(item)
+    return tokens
 
 
 def _audience_list(aud):
     if isinstance(aud, str):
-        if not aud:
-            raise ValueError("aud must not be empty")
         return [aud]
-    if isinstance(aud, (list, tuple)) and any(
+    if isinstance(aud, (list, tuple)) and all(
         isinstance(item, str) and item for item in aud
     ):
         return list(aud)
@@ -36,13 +38,22 @@ def _fail(reason):
 
 
 def normalize_introspection(payload):
-    """Normalize an introspection response, rejecting malformed members."""
+    """Normalize an introspection response, rejecting malformed members.
+
+    The ``active`` member must be a literal boolean.  When it is false the
+    answer means the token is unusable and every other member is ignored,
+    even members whose types would otherwise be malformed.
+    """
     if not isinstance(payload, Mapping):
         raise ValueError("introspection response must be a mapping")
-    active = bool(payload.get("active"))
+    if "active" not in payload or not isinstance(payload["active"], bool):
+        raise ValueError("active must be a boolean")
+    if payload["active"] is False:
+        return {"active": False}
 
-    normalized = {"active": True}
-    normalized["scope"] = parse_scope(payload.get("scope", ""))
+    normalized = {"active": True, "scope": []}
+    if "scope" in payload:
+        normalized["scope"] = parse_scope(payload["scope"])
     if "aud" in payload:
         normalized["aud"] = _audience_list(payload["aud"])
     for name in ("client_id", "sub", "username"):
@@ -57,11 +68,11 @@ def normalize_introspection(payload):
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError(f"{name} must be an integer")
             normalized[name] = value
-    token_type = payload.get("token_type")
-    if token_type is not None:
+    if "token_type" in payload:
+        token_type = payload["token_type"]
         if not isinstance(token_type, str):
             raise ValueError("token_type must be a string")
-        normalized["token_type"] = token_type
+        normalized["token_type"] = token_type.lower()
     return normalized
 
 
@@ -75,10 +86,12 @@ def token_is_active(introspection, now, leeway=0):
     if not normalized["active"]:
         return False
     expiry = normalized.get("exp")
-    if expiry is not None and now > expiry + leeway:
+    if expiry is None:
+        raise ValueError("an active introspection answer must carry an expiry")
+    if now >= expiry + leeway:
         return False
     not_before = normalized.get("nbf")
-    if not_before is not None and now < not_before:
+    if not_before is not None and now + leeway < not_before:
         return False
     return True
 
@@ -109,11 +122,15 @@ def authorize(introspection, request, policy):
         return _fail("malformed")
     if not normalized["active"]:
         return _fail("active")
+    if "exp" not in normalized:
+        return _fail("malformed")
     if not token_is_active(introspection, now, leeway):
         return _fail("inactive")
-    if normalized.get("token_type") != "bearer":
+    token_type = normalized.get("token_type")
+    if token_type is not None and token_type != "bearer":
         return _fail("token_type")
-    if not normalized.get("aud"):
+    audiences = normalized.get("aud")
+    if not audiences or audience not in audiences:
         return _fail("aud")
     if normalized.get("client_id") != request_client:
         return _fail("client")
@@ -135,5 +152,4 @@ def cache_ttl(introspection, now, max_ttl):
     expiry = normalized.get("exp")
     if expiry is None:
         return 0
-    ttl = expiry - now
-    return max(0, ttl)
+    return min(max_ttl, max(0, expiry - now))
